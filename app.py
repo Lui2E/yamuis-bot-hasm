@@ -21,11 +21,8 @@ URL_SHEET_OPCIONES = os.environ.get("URL_SHEET_OPCIONES")
 
 URL_API = f"https://graph.facebook.com/v21.0/{PHONE_ID}/messages" if PHONE_ID else None
 
-# Caché en memoria (5 minutos) para respuestas instantáneas
 CACHE = {"sistemas": [], "opciones": [], "last_update": 0}
 CACHE_TTL = 300
-
-# Estado simple en memoria para recepción de tickets a OTIS
 ESPERANDO_TICKET = set()
 
 
@@ -55,6 +52,15 @@ def obtener_datos(forzar=False):
     return CACHE["sistemas"], CACHE["opciones"]
 
 
+def formatear_url(enlace):
+    enlace = (enlace or "").strip()
+    if not enlace:
+        return "Sin enlace registrado"
+    if not enlace.startswith(("http://", "https://")):
+        return f"http://{enlace}"
+    return enlace
+
+
 # ==========================================
 # FUNCIONES DE ENVÍO WHATSAPP CLOUD API
 # ==========================================
@@ -74,12 +80,35 @@ def enviar_payload(payload):
         logging.error(f"Excepción enviando mensaje: {e}")
 
 
-def enviar_texto(telefono, texto):
+def enviar_texto(telefono, texto, preview_url=False):
     enviar_payload({
         "messaging_product": "whatsapp",
         "to": telefono,
         "type": "text",
-        "text": {"body": texto}
+        "text": {
+            "body": texto,
+            "preview_url": preview_url
+        }
+    })
+
+
+def enviar_botones(telefono, texto, botones):
+    """
+    botones: lista de tuplas [(id_boton, titulo_max_20_chars), ...]
+    """
+    lista_botones = [
+        {"type": "reply", "reply": {"id": btn_id, "title": titulo[:20]}}
+        for btn_id, titulo in botones[:3]
+    ]
+    enviar_payload({
+        "messaging_product": "whatsapp",
+        "to": telefono,
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": texto},
+            "action": {"buttons": lista_botones}
+        }
     })
 
 
@@ -106,31 +135,18 @@ def enviar_menu_principal(telefono):
     })
 
 
-def enviar_boton_volver(telefono, texto):
-    enviar_payload({
-        "messaging_product": "whatsapp",
-        "to": telefono,
-        "type": "interactive",
-        "interactive": {
-            "type": "button",
-            "body": {"text": texto},
-            "action": {
-                "buttons": [
-                    {"type": "reply", "reply": {"id": "VOLVER_INICIO", "title": "🔙 Menú Principal"}}
-                ]
-            }
-        }
-    })
-
-
 def enviar_lista_sistemas(telefono):
     sistemas, _ = obtener_datos()
     if not sistemas:
-        enviar_boton_volver(telefono, "⚠️ Aún no hay sistemas cargados en la hoja de control.")
+        enviar_botones(
+            telefono,
+            "⚠️ Aún no hay sistemas cargados en la hoja de control.",
+            [("VOLVER_INICIO", "🏠 Menú Principal")]
+        )
         return
 
     filas = []
-    for s in sistemas[:10]:  # WhatsApp permite máx. 10 filas por lista
+    for s in sistemas[:10]:
         filas.append({
             "id": f"SYS_{s.get('id', '').strip()}",
             "title": s.get("nombre", "Sistema")[:24],
@@ -157,7 +173,11 @@ def enviar_lista_sistemas(telefono):
 def enviar_lista_opciones(telefono):
     _, opciones = obtener_datos()
     if not opciones:
-        enviar_boton_volver(telefono, "⚠️ Aún no hay opciones informativas configuradas.")
+        enviar_botones(
+            telefono,
+            "⚠️ Aún no hay opciones informativas configuradas.",
+            [("VOLVER_INICIO", "🏠 Menú Principal")]
+        )
         return
 
     filas = []
@@ -194,7 +214,6 @@ def health():
 
 @app.route("/webhook", methods=["GET", "POST"])
 def webhook():
-    # Verificación de Meta
     if request.method == "GET":
         token = request.args.get("hub.verify_token")
         challenge = request.args.get("hub.challenge")
@@ -202,7 +221,6 @@ def webhook():
             return challenge, 200
         return "Token inválido", 403
 
-    # Mensajes entrantes
     data = request.get_json(silent=True) or {}
     try:
         entry = data["entry"][0]["changes"][0]["value"]
@@ -213,7 +231,7 @@ def webhook():
         telefono = msg["from"]
         tipo = msg.get("type")
 
-        # 1. SI EL USUARIO TOCÓ UN BOTÓN O UNA OPCIÓN DE LISTA
+        # 1. INTERACCIÓN CON BOTONES O LISTAS
         if tipo == "interactive":
             inter = msg["interactive"]
             accion_id = ""
@@ -235,9 +253,10 @@ def webhook():
 
             elif accion_id == "MENU_SOPORTE":
                 ESPERANDO_TICKET.add(telefono)
-                enviar_texto(
+                enviar_botones(
                     telefono,
-                    "🛠️ *Soporte Técnico OTIS*\n\nEscribe en un solo mensaje tu *nombre, área/consultorio y el problema* que presentas (ej. _Juan Pérez - Triaje - No imprime HOSIX_):"
+                    "🛠️ *Soporte Técnico OTIS*\n\nEscribe en un solo mensaje tu *nombre, área/consultorio y el problema* que presentas (ej. _Juan Pérez - Triaje - No imprime HOSIX_):",
+                    [("VOLVER_INICIO", "🏠 Cancelar / Inicio")]
                 )
 
             elif accion_id.startswith("SYS_"):
@@ -245,13 +264,28 @@ def webhook():
                 sistemas, _ = obtener_datos()
                 encontrado = next((s for s in sistemas if s.get("id", "").strip() == cod), None)
                 if encontrado:
-                    respuesta = (
-                        f"💻 *{encontrado.get('nombre')}*\n\n"
-                        f"📌 *Función:* {encontrado.get('descripcion')}\n"
-                        f"🔗 *Enlace:* {encontrado.get('url')}\n"
-                        f"ℹ️ *Nota:* {encontrado.get('guia')}"
+                    nombre = encontrado.get("nombre", "Sistema")
+                    descripcion = encontrado.get("descripcion", "")
+                    url_lista = formatear_url(encontrado.get("url", ""))
+                    guia = encontrado.get("guia", "Ingresa con tus credenciales institucionales.")
+
+                    # Mensaje 1: Nombre y función
+                    enviar_texto(telefono, f"💻 *{nombre}*\n📌 *Función:* {descripcion}")
+                    time.sleep(0.3)
+
+                    # Mensaje 2: Enlace clicable listo para abrir
+                    enviar_texto(telefono, f"🔗 *Enlace de acceso:*\n{url_lista}", preview_url=True)
+                    time.sleep(0.3)
+
+                    # Mensaje 3: Nota + Navegación contextual (Menú anterior y Menú principal)
+                    enviar_botones(
+                        telefono,
+                        f"ℹ️ *Nota:* {guia}",
+                        [
+                            ("MENU_SISTEMAS", "⬅️ Ver Sistemas"),
+                            ("VOLVER_INICIO", "🏠 Menú Principal")
+                        ]
                     )
-                    enviar_boton_volver(telefono, respuesta)
                 else:
                     enviar_menu_principal(telefono)
 
@@ -261,33 +295,41 @@ def webhook():
                 encontrado = next((o for o in opciones if o.get("id", "").strip() == cod), None)
                 if encontrado:
                     respuesta = f"📋 *{encontrado.get('titulo')}*\n\n{encontrado.get('respuesta')}"
-                    enviar_boton_volver(telefono, respuesta)
+                    enviar_botones(
+                        telefono,
+                        respuesta,
+                        [
+                            ("MENU_OPCIONES", "⬅️ Ver Opciones"),
+                            ("VOLVER_INICIO", "🏠 Menú Principal")
+                        ]
+                    )
                 else:
                     enviar_menu_principal(telefono)
 
             return jsonify({"status": "ok"}), 200
 
-        # 2. SI EL USUARIO ESCRIBIÓ TEXTO
+        # 2. MENSAJES DE TEXTO
         if tipo == "text":
             texto = msg["text"]["body"].strip()
 
-            # Comando exclusivo para ti: recarga Google Sheets al instante
             if telefono == ADMIN_PHONE and texto.lower() == "/actualizar":
                 obtener_datos(forzar=True)
                 enviar_texto(ADMIN_PHONE, "✅ Yamuis actualizado desde Google Sheets.")
                 return jsonify({"status": "ok"}), 200
 
-            # Comando exclusivo para ti: responder a un ticket
             if telefono == ADMIN_PHONE and texto.startswith("/rta "):
                 partes = texto.split(" ", 2)
                 if len(partes) == 3:
-                    enviar_boton_volver(partes[1], f"👨‍💻 *Respuesta de Soporte OTIS:*\n\n{partes[2]}")
+                    enviar_botones(
+                        partes[1],
+                        f"👨‍💻 *Respuesta de Soporte OTIS:*\n\n{partes[2]}",
+                        [("VOLVER_INICIO", "🏠 Menú Principal")]
+                    )
                     enviar_texto(ADMIN_PHONE, f"✅ Respuesta enviada a {partes[1]}")
                 else:
                     enviar_texto(ADMIN_PHONE, "❌ Formato: `/rta 519XXXXXXXX Mensaje`")
                 return jsonify({"status": "ok"}), 200
 
-            # Si el usuario estaba reportando una falla técnica
             if telefono in ESPERANDO_TICKET:
                 ESPERANDO_TICKET.discard(telefono)
                 if ADMIN_PHONE:
@@ -295,13 +337,13 @@ def webhook():
                         ADMIN_PHONE,
                         f"🚨 *Nuevo Ticket HASM* ({telefono}):\n{texto}\n\n_Responder:_ `/rta {telefono} [mensaje]`"
                     )
-                enviar_boton_volver(
+                enviar_botones(
                     telefono,
-                    "✅ *Reporte enviado a OTIS.*\nUn ingeniero de sistemas revisará tu caso a la brevedad."
+                    "✅ *Reporte enviado a OTIS.*\nUn ingeniero de sistemas revisará tu caso a la brevedad.",
+                    [("VOLVER_INICIO", "🏠 Menú Principal")]
                 )
                 return jsonify({"status": "ok"}), 200
 
-            # Cualquier saludo o mensaje inicial despliega el menú interactivo
             enviar_menu_principal(telefono)
 
     except Exception as e:
