@@ -57,22 +57,9 @@ def formatear_url(enlace):
     enlace = (enlace or "").strip()
     if not enlace:
         return "https://hasm.gob.pe"
-
-    sin_proto = re.sub(r"^https?://", "", enlace)
-    partes = sin_proto.split("/", 1)
-    host_puerto = partes[0]
-    ruta = f"/{partes[1]}" if len(partes) > 1 else ""
-
-    hp = host_puerto.split(":")
-    host = hp[0]
-    puerto = f":{hp[1]}" if len(hp) > 1 else ""
-
-    # Convierte IPs privadas (ej. 192.168.200.32) a dominio válido para botón cta_url
-    if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", host):
-        host = f"{host.replace('.', '-')}.sslip.io"
-
-    proto = "https://" if enlace.startswith("https://") else "http://"
-    return f"{proto}{host}{puerto}{ruta}"
+    if not enlace.startswith(("http://", "https://")):
+        return f"https://{enlace}"
+    return enlace
 
 
 # ==========================================
