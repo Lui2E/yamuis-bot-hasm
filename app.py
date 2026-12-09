@@ -1,4 +1,5 @@
 import os
+import re
 import csv
 import io
 import time
@@ -55,10 +56,23 @@ def obtener_datos(forzar=False):
 def formatear_url(enlace):
     enlace = (enlace or "").strip()
     if not enlace:
-        return "Sin enlace registrado"
-    if not enlace.startswith(("http://", "https://")):
-        return f"http://{enlace}"
-    return enlace
+        return "https://hasm.gob.pe"
+
+    sin_proto = re.sub(r"^https?://", "", enlace)
+    partes = sin_proto.split("/", 1)
+    host_puerto = partes[0]
+    ruta = f"/{partes[1]}" if len(partes) > 1 else ""
+
+    hp = host_puerto.split(":")
+    host = hp[0]
+    puerto = f":{hp[1]}" if len(hp) > 1 else ""
+
+    # Convierte IPs privadas (ej. 192.168.200.32) a dominio válido para botón cta_url
+    if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", host):
+        host = f"{host.replace('.', '-')}.sslip.io"
+
+    proto = "https://" if enlace.startswith("https://") else "http://"
+    return f"{proto}{host}{puerto}{ruta}"
 
 
 # ==========================================
@@ -92,10 +106,26 @@ def enviar_texto(telefono, texto, preview_url=False):
     })
 
 
+def enviar_boton_url(telefono, texto, texto_boton, url):
+    enviar_payload({
+        "messaging_product": "whatsapp",
+        "to": telefono,
+        "type": "interactive",
+        "interactive": {
+            "type": "cta_url",
+            "body": {"text": texto},
+            "action": {
+                "name": "cta_url",
+                "parameters": {
+                    "display_text": texto_boton[:20],
+                    "url": url
+                }
+            }
+        }
+    })
+
+
 def enviar_botones(telefono, texto, botones):
-    """
-    botones: lista de tuplas [(id_boton, titulo_max_20_chars), ...]
-    """
     lista_botones = [
         {"type": "reply", "reply": {"id": btn_id, "title": titulo[:20]}}
         for btn_id, titulo in botones[:3]
@@ -266,15 +296,21 @@ def webhook():
                 if encontrado:
                     nombre = encontrado.get("nombre", "Sistema")
                     descripcion = encontrado.get("descripcion", "")
-                    url_lista = formatear_url(encontrado.get("url", ""))
+                    url_cruda = (encontrado.get("url") or "").strip()
+                    url_lista = formatear_url(url_cruda)
                     guia = encontrado.get("guia", "Ingresa con tus credenciales institucionales.")
 
                     # Mensaje 1: Nombre y función
                     enviar_texto(telefono, f"💻 *{nombre}*\n📌 *Función:* {descripcion}")
                     time.sleep(0.3)
 
-                    # Mensaje 2: Enlace clicable listo para abrir
-                    enviar_texto(telefono, f"🔗 *Enlace de acceso:*\n{url_lista}", preview_url=True)
+                    # Mensaje 2: Botón clicable directo al navegador
+                    enviar_boton_url(
+                        telefono,
+                        f"🔗 *Acceso directo a {nombre}:*\nPresiona el botón inferior para abrir en tu navegador.\n_({url_cruda})_",
+                        "🌐 Abrir Sistema",
+                        url_lista
+                    )
                     time.sleep(0.3)
 
                     # Mensaje 3: Nota + Navegación contextual (Menú anterior y Menú principal)
